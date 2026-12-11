@@ -1,18 +1,22 @@
 # Keeps the free Supabase project awake.
 #
-# Free Supabase projects pause after about a week with no database activity.
-# This runs a small read-only query twice a week so the project stays up while
-# we build. Delete this file once the project is on the Pro plan.
+# Free Supabase projects pause after about a week of low database activity.
+# Supabase's guide says a few requests to the database each day are usually
+# enough, so this runs a small read-only query every day. Delete this file
+# once the project is on the Pro plan, where projects are never paused.
+#
+# A paused project can't be woken by this job. Resume it from the Supabase
+# dashboard first; the job then keeps it awake from there.
 #
 # It uses the same public (publishable) key as the website, read from config.js,
 # and reads only the public business directory. Never put the secret or
-# service-role key here.
+# service-role key here: this job needs no more access than any visitor has.
 
 name: Keep Supabase awake
 
 on:
   schedule:
-    - cron: "17 3 * * 1,4"   # Mondays and Thursdays, 03:17 UTC (13:17 in PNG)
+    - cron: "17 3 * * *"     # every day, 03:17 UTC (13:17 in PNG)
   workflow_dispatch:          # "Run workflow" button on the Actions tab
 
 permissions:
@@ -23,10 +27,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           sparse-checkout: config.js
           sparse-checkout-cone-mode: false
+          persist-credentials: false
 
       - name: Query the database
         run: |
@@ -36,16 +41,25 @@ jobs:
             echo "config.js has no Supabase project set; nothing to keep awake."
             exit 0
           fi
+          host=${url#https://}; host=${host%%/*}
           for attempt in 1 2 3; do
+            rm -f body.json
+            # curl prints 000 itself when it can't connect, so don't add another.
             code=$(curl -sS -o body.json -w '%{http_code}' --max-time 30 \
               -H "apikey: $key" \
-              "$url/rest/v1/public_smes?select=id&limit=1" || echo 000)
+              "$url/rest/v1/public_smes?select=id&limit=1") || true
             if [ "$code" = "200" ]; then
               echo "Supabase answered (HTTP 200): $(cat body.json)"
               exit 0
             fi
-            echo "Attempt $attempt: HTTP $code"; cat body.json 2>/dev/null; echo
-            sleep $((attempt * 20))
+            echo "Attempt $attempt: HTTP ${code:-000}"
+            cat body.json 2>/dev/null || true
+            echo
+            [ "$attempt" -lt 3 ] && sleep $((attempt * 20))
           done
-          echo "::error::Supabase did not answer. If the project is paused, restore it from the Supabase dashboard."
+          if ! getent hosts "$host" >/dev/null; then
+            echo "::error::$host does not resolve. Supabase removes a paused project's address, so the project is most likely paused. Resume it from the Supabase dashboard (within 90 days of the pause), then run this workflow again."
+          else
+            echo "::error::Supabase did not answer with HTTP 200 after 3 tries. Check the project's status in the Supabase dashboard."
+          fi
           exit 1
